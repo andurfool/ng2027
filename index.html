@@ -96,6 +96,13 @@
     }
     .address { margin-top: 4px; color: #d7d7d7; }
     .address span { color: var(--muted); }
+    .sync {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .sync.ok { color: #ff8d94; }
+    .sync.bad { color: #ff5d67; }
 
     .stats {
       display: grid;
@@ -625,6 +632,7 @@
     <h1>Затраты</h1>
     <p class="when" id="when">—</p>
     <p class="address"><span>Адрес сбора · </span>микрорайон Октябрьский, 1</p>
+    <p class="sync" id="syncState">Подключаю общий список…</p>
 
     <section class="stats" aria-label="Общий прогресс">
       <div class="stat">
@@ -770,6 +778,7 @@
     const fill = document.getElementById("fill");
     const glow = document.getElementById("glow");
     const knob = document.getElementById("knob");
+    const syncState = document.getElementById("syncState");
     const countEl = document.getElementById("count");
     const emptyEl = document.getElementById("empty");
     const dealsEl = document.getElementById("deals");
@@ -798,7 +807,12 @@
 
     let items = [];
     let discounts = [];
+    let removedItems = [];
+    let removedDiscounts = [];
     let lastCat = "food";
+    let pushTimer = 0;
+    let syncing = false;
+    let syncQueued = false;
     let mode = "browse";
     let selected = new Set();
     let editingItemId = null;
@@ -885,8 +899,83 @@
       return !!(deal && deal.id !== editingDiscountId);
     }
 
+    function remember() {
+      localStorage.setItem(KEY, JSON.stringify({ items, discounts, removedItems, removedDiscounts, lastCat }));
+    }
+
     function persist() {
-      localStorage.setItem(KEY, JSON.stringify({ items, discounts, lastCat }));
+      remember();
+      schedulePush();
+    }
+
+    function schedulePush() {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(pushState, 280);
+    }
+
+    async function readRemote() {
+      const response = await fetch("/api/list?t=" + Date.now(), { cache: "no-store" });
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      return data && typeof data === "object" ? data : emptyState();
+    }
+
+    async function writeRemote(state) {
+      const response = await fetch("/api/list", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(state)
+      });
+      if (!response.ok) throw new Error(String(response.status));
+    }
+
+    async function pushState() {
+      if (location.protocol === "file:") {
+        setSync("bad", "Это копия только на этом телефоне. Откройте общую ссылку.");
+        return;
+      }
+      if (syncing) {
+        syncQueued = true;
+        return;
+      }
+      syncing = true;
+      try {
+        const remote = await readRemote();
+        let merged = mergeStates(snapshot(), remote);
+        const writing = !sameState(merged, normalizeRemote(remote));
+        if (writing) setSync("", "Сохраняю общий список…");
+        if (writing) await writeRemote(merged);
+        const latest = await readRemote();
+        const again = mergeStates(merged, latest);
+        if (!sameState(again, normalizeRemote(latest))) {
+          await writeRemote(again);
+          merged = again;
+        } else {
+          merged = again;
+        }
+        const changed = !sameState(snapshot(), merged);
+        applyState(merged);
+        if (changed) render();
+        setSync("ok", "Общий список");
+      } catch (err) {
+        setSync("bad", "Нет связи с общим списком");
+      } finally {
+        syncing = false;
+        if (syncQueued) {
+          syncQueued = false;
+          schedulePush();
+        }
+      }
+    }
+
+    function normalizeRemote(raw) {
+      const ids = new Set((raw.items || []).map((item) => item && item.id).filter(Boolean).map(String));
+      return {
+        items: (raw.items || []).map(normalizeItem).filter(Boolean),
+        discounts: (raw.discounts || []).map((discount) => normalizeDiscount(discount, ids)).filter(Boolean),
+        removedItems: normalizeRemoved(raw.removedItems),
+        removedDiscounts: normalizeRemoved(raw.removedDiscounts)
+      };
     }
 
     function normalizeItem(item) {
@@ -896,8 +985,119 @@
         name: String(item.name).slice(0, 48),
         price: clampMoney(item.price),
         category: knownCat(item.category),
-        bought: !!item.bought
+        bought: !!item.bought,
+        updatedAt: Number(item.updatedAt) || 0
       };
+    }
+
+    function normalizeDiscount(discount, ids) {
+      if (!discount || !discount.id) return null;
+      const seen = new Set();
+      const itemIds = (discount.itemIds || []).map(String).filter((id) => ids.has(id) && !seen.has(id) && seen.add(id));
+      const amount = clampMoney(discount.amount);
+      if (!itemIds.length || amount <= 0) return null;
+      return { id: String(discount.id), amount, itemIds, updatedAt: Number(discount.updatedAt) || 0 };
+    }
+
+    function normalizeRemoved(list) {
+      const map = new Map();
+      for (const entry of list || []) {
+        if (!entry || !entry.id) continue;
+        const at = Number(entry.at) || 0;
+        if (at > (map.get(String(entry.id)) || 0)) map.set(String(entry.id), at);
+      }
+      return [...map].map(([id, at]) => ({ id, at }));
+    }
+
+    function emptyState() {
+      return { items: [], discounts: [], removedItems: [], removedDiscounts: [], updatedAt: 0 };
+    }
+
+    function snapshot() {
+      return {
+        items,
+        discounts,
+        removedItems,
+        removedDiscounts,
+        updatedAt: Date.now()
+      };
+    }
+
+    function removedMap(list) {
+      const map = new Map();
+      for (const entry of list) map.set(entry.id, entry.at);
+      return map;
+    }
+
+    function mergeList(local, remote, removed) {
+      const localById = new Map(local.map((item) => [item.id, item]));
+      const seen = new Set();
+      const out = [];
+      for (const item of remote) {
+        seen.add(item.id);
+        const mine = localById.get(item.id);
+        const chosen = mine && (mine.updatedAt || 0) >= (item.updatedAt || 0) ? mine : item;
+        if ((removed.get(chosen.id) || 0) > (chosen.updatedAt || 0)) continue;
+        out.push(chosen);
+      }
+      for (const item of local) {
+        if (seen.has(item.id)) continue;
+        if ((removed.get(item.id) || 0) > (item.updatedAt || 0)) continue;
+        out.push(item);
+      }
+      return out;
+    }
+
+    function mergeStates(local, remote) {
+      const removedItemsAll = normalizeRemoved([...(remote.removedItems || []), ...(local.removedItems || [])]);
+      const removedDiscountsAll = normalizeRemoved([...(remote.removedDiscounts || []), ...(local.removedDiscounts || [])]);
+      const itemRemoved = removedMap(removedItemsAll);
+      const discountRemoved = removedMap(removedDiscountsAll);
+      const localItems = (local.items || []).map(normalizeItem).filter(Boolean);
+      const remoteItems = (remote.items || []).map(normalizeItem).filter(Boolean);
+      const itemsMerged = mergeList(localItems, remoteItems, itemRemoved);
+      const ids = new Set(itemsMerged.map((item) => item.id));
+      const localDiscounts = (local.discounts || []).map((discount) => normalizeDiscount(discount, ids)).filter(Boolean);
+      const remoteDiscounts = (remote.discounts || []).map((discount) => normalizeDiscount(discount, ids)).filter(Boolean);
+      const discountsMerged = mergeList(localDiscounts, remoteDiscounts, discountRemoved);
+      const seen = new Set();
+      for (const discount of discountsMerged) {
+        discount.itemIds = discount.itemIds.filter((id) => ids.has(id) && !seen.has(id) && seen.add(id));
+      }
+      return {
+        items: itemsMerged,
+        discounts: discountsMerged.filter((discount) => discount.itemIds.length),
+        removedItems: removedItemsAll,
+        removedDiscounts: removedDiscountsAll,
+        updatedAt: Math.max(Number(local.updatedAt) || 0, Number(remote.updatedAt) || 0, Date.now())
+      };
+    }
+
+    function sameState(a, b) {
+      return JSON.stringify({
+        items: a.items,
+        discounts: a.discounts,
+        removedItems: a.removedItems,
+        removedDiscounts: a.removedDiscounts
+      }) === JSON.stringify({
+        items: b.items,
+        discounts: b.discounts,
+        removedItems: b.removedItems,
+        removedDiscounts: b.removedDiscounts
+      });
+    }
+
+    function applyState(state) {
+      items = state.items;
+      discounts = state.discounts;
+      removedItems = state.removedItems;
+      removedDiscounts = state.removedDiscounts;
+      remember();
+    }
+
+    function setSync(kind, text) {
+      syncState.className = "sync" + (kind ? " " + kind : "");
+      syncState.textContent = text;
     }
 
     function load() {
@@ -905,16 +1105,11 @@
         const raw = JSON.parse(localStorage.getItem(KEY) || "null");
         if (raw && Array.isArray(raw.items)) {
           items = raw.items.map(normalizeItem).filter(Boolean);
-          lastCat = knownCat(raw.lastCat || "food");
           const ids = new Set(items.map((item) => item.id));
-          const seen = new Set();
-          discounts = Array.isArray(raw.discounts) ? raw.discounts.map((discount) => {
-            if (!discount || !discount.id) return null;
-            const itemIds = (discount.itemIds || []).map(String).filter((id) => ids.has(id) && !seen.has(id) && seen.add(id));
-            const amount = clampMoney(discount.amount);
-            if (!itemIds.length || amount <= 0) return null;
-            return { id: String(discount.id), amount, itemIds };
-          }).filter(Boolean) : [];
+          discounts = (raw.discounts || []).map((discount) => normalizeDiscount(discount, ids)).filter(Boolean);
+          removedItems = normalizeRemoved(raw.removedItems);
+          removedDiscounts = normalizeRemoved(raw.removedDiscounts);
+          lastCat = knownCat(raw.lastCat || "food");
           return;
         }
       } catch (err) {
@@ -932,7 +1127,8 @@
           name: String(item.name).slice(0, 48),
           price: clampMoney(item.need || item.spent || 0),
           category: "other",
-          bought: Number(item.spent) > 0
+          bought: Number(item.spent) > 0,
+          updatedAt: Date.now()
         }));
         if (items.length) persist();
       } catch (err) {
@@ -1010,6 +1206,7 @@
       if (item.bought) check.append(icon());
       check.addEventListener("click", () => {
         item.bought = !item.bought;
+        item.updatedAt = Date.now();
         persist();
         render();
       });
@@ -1362,9 +1559,10 @@
           current.price = price;
           current.category = draftCat;
           current.bought = draftBought;
+          current.updatedAt = Date.now();
         }
       } else {
-        const created = { id: uid(), name, price, category: draftCat, bought: draftBought };
+        const created = { id: uid(), name, price, category: draftCat, bought: draftBought, updatedAt: Date.now() };
         items.push(created);
         highlightId = created.id;
       }
@@ -1383,8 +1581,14 @@
         return;
       }
       const id = editingItemId;
+      const at = Date.now();
+      removedItems.push({ id, at });
       items = items.filter((item) => item.id !== id);
-      discounts = discounts.map((discount) => ({ ...discount, itemIds: discount.itemIds.filter((itemId) => itemId !== id) })).filter((discount) => discount.itemIds.length);
+      discounts = discounts.map((discount) => ({
+        ...discount,
+        itemIds: discount.itemIds.filter((itemId) => itemId !== id),
+        updatedAt: discount.itemIds.includes(id) ? at : discount.updatedAt
+      })).filter((discount) => discount.itemIds.length);
       persist();
       closeSheet();
       render();
@@ -1413,16 +1617,19 @@
         discountInput.focus();
         return;
       }
+      const at = Date.now();
       discounts = discounts.map((discount) => {
         if (discount.id === editingDiscountId) return discount;
-        return { ...discount, itemIds: discount.itemIds.filter((id) => !ids.includes(id)) };
+        const itemIds = discount.itemIds.filter((id) => !ids.includes(id));
+        return itemIds.length === discount.itemIds.length ? discount : { ...discount, itemIds, updatedAt: at };
       }).filter((discount) => discount.itemIds.length);
       if (editingDiscountId && discounts.some((discount) => discount.id === editingDiscountId)) {
         const current = discounts.find((discount) => discount.id === editingDiscountId);
         current.amount = amount;
         current.itemIds = ids;
+        current.updatedAt = at;
       } else {
-        discounts.unshift({ id: uid(), amount, itemIds: ids });
+        discounts.unshift({ id: uid(), amount, itemIds: ids, updatedAt: at });
       }
       persist();
       closeSheet();
@@ -1441,6 +1648,7 @@
         delDiscount.classList.add("arm");
         return;
       }
+      removedDiscounts.push({ id: editingDiscountId, at: Date.now() });
       discounts = discounts.filter((discount) => discount.id !== editingDiscountId);
       persist();
       closeSheet();
@@ -1448,12 +1656,18 @@
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) setupWhen();
+      if (document.hidden) return;
+      setupWhen();
+      pushState();
     });
 
     load();
     setupWhen();
     render();
+    pushState();
+    setInterval(() => {
+      if (!document.hidden) pushState();
+    }, 4000);
   </script>
 </body>
 </html>
